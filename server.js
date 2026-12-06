@@ -11,217 +11,458 @@ require("dotenv").config();
 
 const JWT_SECRET = process.env.JWT_SECRET;
 const ADMIN_SECRET = process.env.ADMIN_SECRET;
-const CORS_ORIGIN = process.env.CORS_ORIGIN;
-const IS_PRODUCTION = process.env.NODE_ENV === "production";
+const MONGO_URI = process.env.MONGO_URI;
+const NODE_ENV = process.env.NODE_ENV || "development";
+const IS_PRODUCTION = NODE_ENV === "production";
+const PORT = Number(process.env.PORT) || 5000;
+const TIME_ZONE = process.env.TIME_ZONE || "Africa/Cairo";
 
-if (!JWT_SECRET) {
-  console.warn(
-    "تحذير: متغير البيئة JWT_SECRET غير موجود. لازم تحطه في .env قبل النشر (JWT_SECRET=نص عشوائي طويل)."
-  );
-  if (IS_PRODUCTION) {
-    console.error("إيقاف السيرفر: لا يمكن التشغيل في وضع الإنتاج بدون JWT_SECRET.");
-    process.exit(1);
-  }
+const allowedOrigins = (process.env.CORS_ORIGIN || "")
+  .split(",")
+  .map(origin => origin.trim())
+  .filter(Boolean);
+
+if (!JWT_SECRET || JWT_SECRET.length < 32) {
+  console.error("JWT_SECRET must contain at least 32 characters.");
+  process.exit(1);
 }
 
-if (!ADMIN_SECRET) {
-  console.warn(
-    "تحذير: متغير البيئة ADMIN_SECRET غير موجود. إنشاء كهنة جدد هيكون معطّل تمامًا لحد ما تحطه."
-  );
+if (!MONGO_URI) {
+  console.error("MONGO_URI is required.");
+  process.exit(1);
 }
 
-if (!CORS_ORIGIN) {
-  console.warn(
-    "تحذير: متغير البيئة CORS_ORIGIN غير موجود. السيرفر هيقبل طلبات من أي دومين (*) — مناسب للتجربة بس مش موصى بيه في الإنتاج."
-  );
+if (IS_PRODUCTION && (!ADMIN_SECRET || ADMIN_SECRET.length < 32)) {
+  console.error("A strong ADMIN_SECRET is required in production.");
+  process.exit(1);
 }
 
-function handleError(res, err, status = 500) {
-  console.error(err);
-  res.status(status).json({ success: false, error: "حدث خطأ في السيرفر، حاول مرة أخرى" });
+if (IS_PRODUCTION && (
+  allowedOrigins.length === 0 ||
+  allowedOrigins.includes("*")
+)) {
+  console.error("A valid CORS_ORIGIN is required in production.");
+  process.exit(1);
 }
 
 const app = express();
 const server = http.createServer(app);
+const client = new MongoClient(MONGO_URI);
+
+let db;
+let cleanupInterval;
 
 const io = new Server(server, {
   cors: {
-    origin: CORS_ORIGIN || "*",
+    origin: allowedOrigins.length ? allowedOrigins : "*",
     methods: ["GET", "POST"]
-  }
+  },
+  maxHttpBufferSize: 1e6
 });
 
-function signToken(payload) {
-  return jwt.sign(payload, JWT_SECRET, { expiresIn: "7d" });
-}
+const corsOptions = {
+  origin(origin, callback) {
+    if (!origin) return callback(null, true);
 
-function authenticate(req, res, next) {
-  const header = req.headers.authorization || "";
-  const token = header.startsWith("Bearer ") ? header.slice(7) : null;
-
-  if (!token) {
-    return res.status(401).json({ success: false, error: "يجب تسجيل الدخول" });
-  }
-
-  try {
-    req.auth = jwt.verify(token, JWT_SECRET);
-    next();
-  } catch (err) {
-    return res.status(401).json({ success: false, error: "الجلسة منتهية، سجّل الدخول تاني" });
-  }
-}
-
-function requireSelfUser(paramName) {
-  return (req, res, next) => {
-    if (req.auth?.role !== "user" || req.auth.id !== req.params[paramName]) {
-      return res.status(403).json({ success: false, error: "غير مصرح لك بهذا الإجراء" });
+    if (!IS_PRODUCTION && allowedOrigins.length === 0) {
+      return callback(null, true);
     }
-    next();
-  };
-}
 
-function requireSelfPriest(paramName) {
-  return (req, res, next) => {
-    const target = decodeURIComponent(req.params[paramName] || "");
-    if (req.auth?.role !== "priest" || req.auth.name !== target) {
-      return res.status(403).json({ success: false, error: "غير مصرح لك بهذا الإجراء" });
+    if (allowedOrigins.includes(origin)) {
+      return callback(null, true);
     }
-    next();
-  };
-}
 
-function requireRole(role) {
-  return (req, res, next) => {
-    if (req.auth?.role !== role) {
-      return res.status(403).json({ success: false, error: "غير مصرح لك بهذا الإجراء" });
-    }
-    next();
-  };
-}
-
-function requireAdminSecret(req, res, next) {
-  const provided = req.headers["x-admin-secret"];
-  if (!ADMIN_SECRET || !provided || provided !== ADMIN_SECRET) {
-    return res.status(403).json({ success: false, error: "غير مصرح" });
-  }
-  next();
-}
-
-io.use((socket, next) => {
-  const token = socket.handshake.auth?.token;
-  if (!token) {
-    return next(new Error("unauthorized"));
-  }
-  try {
-    socket.data.auth = jwt.verify(token, JWT_SECRET);
-    next();
-  } catch (err) {
-    next(new Error("unauthorized"));
-  }
-});
-
-io.on("connection", (socket) => {
-  socket.on("join", (room) => {
-    if (!room || typeof room !== "string") return;
-
-    const auth = socket.data.auth;
-
-    if (room.startsWith("user:") && auth?.role === "user" && room === `user:${auth.id}`) {
-      socket.join(room);
-    } else if (room.startsWith("priest:") && auth?.role === "priest" && room === `priest:${auth.name}`) {
-      socket.join(room);
-    }
-  });
-
-  socket.on("leave", (room) => {
-    if (room) socket.leave(room);
-  });
-});
-
-function notifyPriest(priestName, event, payload) {
-  if (!priestName) return;
-  io.to(`priest:${priestName}`).emit(event, payload || {});
-}
-
-function notifyUser(userId, event, payload) {
-  if (!userId) return;
-  io.to(`user:${userId.toString()}`).emit(event, payload || {});
-}
+    return callback(new Error("Origin not allowed"));
+  },
+  methods: ["GET", "POST", "PATCH", "DELETE", "PUT"],
+  allowedHeaders: [
+    "Content-Type",
+    "Authorization",
+    "x-admin-secret"
+  ]
+};
 
 app.use(helmet());
-
-app.use(cors({
-  origin: CORS_ORIGIN || "*",
-  methods: ["GET", "POST", "PATCH", "DELETE", "PUT"],
-  allowedHeaders: ["Content-Type", "Authorization", "x-admin-secret"]
-}));
-
+app.use(cors(corsOptions));
 app.use(express.json({ limit: "1mb" }));
+
+app.use((req, res, next) => {
+  res.setHeader("Cache-Control", "no-store");
+  next();
+});
 
 const authLimiter = rateLimit({
   windowMs: 15 * 60 * 1000,
   max: 20,
   standardHeaders: true,
   legacyHeaders: false,
-  message: { success: false, error: "محاولات كثيرة جدًا، حاول تاني بعد شوية" }
+  message: {
+    success: false,
+    error: "محاولات كثيرة جدًا، حاول تاني بعد شوية"
+  }
 });
 
-const MONGO_URI = process.env.MONGO_URI || "mongodb://localhost:27017/booking-app";
-const client = new MongoClient(MONGO_URI);
+const apiLimiter = rateLimit({
+  windowMs: 60 * 1000,
+  max: 120,
+  standardHeaders: true,
+  legacyHeaders: false,
+  message: {
+    success: false,
+    error: "طلبات كثيرة جدًا، حاول تاني بعد شوية"
+  }
+});
 
-let db;
+app.use("/api", apiLimiter);
 
-async function deleteExpiredBookings() {
-  const today = new Date().toISOString().split("T")[0];
-
-  const expiredBookingsCount = await db.collection("bookings").countDocuments({
-    date: { $lt: today }
+function sendError(res, status, message) {
+  return res.status(status).json({
+    success: false,
+    error: message
   });
-
-  const expiredSlotsCount = await db.collection("priestSlots").countDocuments({
-    date: { $lt: today }
-  });
-
-  if (expiredBookingsCount === 0 && expiredSlotsCount === 0) return;
-
-  await db.collection("bookings").deleteMany({
-    date: { $lt: today }
-  });
-
-  await db.collection("priestSlots").deleteMany({
-    date: { $lt: today }
-  });
-
-  io.emit("cleanup");
 }
 
-async function startServer() {  
+function handleError(res, err) {
+  console.error(err);
+
+  if (err?.code === 11000) {
+    return sendError(res, 409, "هذه البيانات مستخدمة بالفعل");
+  }
+
+  return sendError(res, 500, "حدث خطأ في السيرفر، حاول مرة أخرى");
+}
+
+function isString(value, min = 1, max = 500) {
+  return (
+    typeof value === "string" &&
+    value.trim().length >= min &&
+    value.trim().length <= max
+  );
+}
+
+function validObjectId(id) {
+  return typeof id === "string" && ObjectId.isValid(id) &&
+    new ObjectId(id).toString() === id;
+}
+
+function objectId(id) {
+  if (!validObjectId(id)) {
+    const error = new Error("INVALID_OBJECT_ID");
+    error.statusCode = 400;
+    throw error;
+  }
+
+  return new ObjectId(id);
+}
+
+function validDate(date) {
+  if (!isString(date, 10, 10)) return false;
+
+  const parsed = new Date(`${date}T00:00:00.000Z`);
+
+  return (
+    !Number.isNaN(parsed.getTime()) &&
+    parsed.toISOString().slice(0, 10) === date
+  );
+}
+
+function validTime(time) {
+  return (
+    typeof time === "string" &&
+    /^([01]\d|2[0-3]):[0-5]\d$/.test(time)
+  );
+}
+
+function validPassword(password) {
+  return typeof password === "string" &&
+    password.length >= 8 &&
+    password.length <= 128;
+}
+
+function getToday() {
+  const parts = new Intl.DateTimeFormat("en-CA", {
+    timeZone: TIME_ZONE,
+    year: "numeric",
+    month: "2-digit",
+    day: "2-digit"
+  }).formatToParts(new Date());
+
+  const values = {};
+
+  for (const part of parts) {
+    values[part.type] = part.value;
+  }
+
+  return `${values.year}-${values.month}-${values.day}`;
+}
+
+function signToken(payload) {
+  return jwt.sign(payload, JWT_SECRET, {
+    expiresIn: "30m",
+    issuer: "booking-app",
+    audience: "booking-app"
+  });
+}
+
+function authenticate(req, res, next) {
+  const header = req.headers.authorization || "";
+  const token = header.startsWith("Bearer ")
+    ? header.slice(7)
+    : null;
+
+  if (!token) {
+    return sendError(res, 401, "يجب تسجيل الدخول");
+  }
+
   try {
-    await client.connect();
-    db = client.db();
-
-    console.log("Connected to MongoDB successfully");
-
-    await deleteExpiredBookings();
-
-    setInterval(async () => {
-      try {
-        await deleteExpiredBookings();
-      } catch (err) {
-        console.error(err);
-      }
-    }, 1000 * 60 * 5);
-
-    const PORT = process.env.PORT || 5000;
-    server.listen(PORT, "0.0.0.0", () => {
-      console.log(`Server is running on port ${PORT}`);
+    req.auth = jwt.verify(token, JWT_SECRET, {
+      issuer: "booking-app",
+      audience: "booking-app"
     });
-  } catch (err) {
-    console.error("MongoDB connection error:", err);
+
+    next();
+  } catch {
+    return sendError(res, 401, "الجلسة منتهية، سجّل الدخول تاني");
   }
 }
 
-startServer();
+function requireRole(role) {
+  return (req, res, next) => {
+    if (req.auth?.role !== role) {
+      return sendError(res, 403, "غير مصرح لك بهذا الإجراء");
+    }
+
+    next();
+  };
+}
+
+function requireSelfUser(paramName) {
+  return (req, res, next) => {
+    if (
+      req.auth?.role !== "user" ||
+      req.auth.id !== req.params[paramName]
+    ) {
+      return sendError(res, 403, "غير مصرح لك بهذا الإجراء");
+    }
+
+    next();
+  };
+}
+
+function requireSelfPriest(paramName) {
+  return (req, res, next) => {
+    let target;
+
+    try {
+      target = decodeURIComponent(req.params[paramName] || "");
+    } catch {
+      return sendError(res, 400, "بيانات غير صحيحة");
+    }
+
+    if (
+      req.auth?.role !== "priest" ||
+      req.auth.name !== target
+    ) {
+      return sendError(res, 403, "غير مصرح لك بهذا الإجراء");
+    }
+
+    next();
+  };
+}
+
+function requireAdminSecret(req, res, next) {
+  const provided = req.headers["x-admin-secret"];
+
+  if (
+    !ADMIN_SECRET ||
+    typeof provided !== "string" ||
+    provided.length !== ADMIN_SECRET.length ||
+    provided !== ADMIN_SECRET
+  ) {
+    return sendError(res, 403, "غير مصرح");
+  }
+
+  next();
+}
+
+function notifyPriest(priestName, event, payload) {
+  if (priestName) {
+    io.to(`priest:${priestName}`).emit(event, payload || {});
+  }
+}
+
+function notifyUser(userId, event, payload) {
+  if (userId) {
+    io.to(`user:${userId.toString()}`).emit(event, payload || {});
+  }
+}
+
+const socketLimiter = new Map();
+
+io.use((socket, next) => {
+  const token = socket.handshake.auth?.token;
+
+  if (typeof token !== "string") {
+    return next(new Error("unauthorized"));
+  }
+
+  try {
+    socket.data.auth = jwt.verify(token, JWT_SECRET, {
+      issuer: "booking-app",
+      audience: "booking-app"
+    });
+
+    next();
+  } catch {
+    next(new Error("unauthorized"));
+  }
+});
+
+io.on("connection", socket => {
+  socketLimiter.set(socket.id, {
+    count: 0,
+    startedAt: Date.now()
+  });
+
+  socket.use((packet, next) => {
+    const data = socketLimiter.get(socket.id);
+
+    if (!data) return next(new Error("unauthorized"));
+
+    const now = Date.now();
+
+    if (now - data.startedAt >= 60000) {
+      data.count = 0;
+      data.startedAt = now;
+    }
+
+    data.count++;
+
+    if (data.count > 60) {
+      return next(new Error("rate limit exceeded"));
+    }
+
+    next();
+  });
+
+  socket.on("join", room => {
+    if (typeof room !== "string" || room.length > 300) return;
+
+    const auth = socket.data.auth;
+
+    if (
+      auth?.role === "user" &&
+      room === `user:${auth.id}`
+    ) {
+      socket.join(room);
+    } else if (
+      auth?.role === "priest" &&
+      room === `priest:${auth.name}`
+    ) {
+      socket.join(room);
+    }
+  });
+
+  socket.on("leave", room => {
+    if (typeof room !== "string") return;
+
+    const auth = socket.data.auth;
+
+    if (
+      (auth?.role === "user" && room === `user:${auth.id}`) ||
+      (auth?.role === "priest" && room === `priest:${auth.name}`)
+    ) {
+      socket.leave(room);
+    }
+  });
+
+  socket.on("disconnect", () => {
+    socketLimiter.delete(socket.id);
+  });
+});
+
+app.get("/health", (req, res) => {
+  const connected = client.topology?.isConnected();
+
+  res.status(connected ? 200 : 503).json({
+    success: connected,
+    status: connected ? "healthy" : "database unavailable"
+  });
+});
+
+async function deleteExpiredBookings() {
+  const today = getToday();
+
+  const [bookingsResult, slotsResult] = await Promise.all([
+    db.collection("bookings").deleteMany({
+      date: { $lt: today }
+    }),
+    db.collection("priestSlots").deleteMany({
+      date: { $lt: today }
+    })
+  ]);
+
+  if (
+    bookingsResult.deletedCount > 0 ||
+    slotsResult.deletedCount > 0
+  ) {
+    io.emit("cleanup");
+  }
+}
+
+async function createIndexes() {
+  await Promise.all([
+    db.collection("users").createIndex(
+      { phone: 1 },
+      { unique: true }
+    ),
+    db.collection("priests").createIndex(
+      { name: 1 },
+      { unique: true }
+    ),
+    db.collection("priestSlots").createIndex(
+      { priestName: 1, date: 1, startTime: 1 },
+      { unique: true }
+    ),
+    db.collection("bookings").createIndex({
+      userId: 1,
+      priestName: 1,
+      date: 1,
+      status: 1
+    }),
+    db.collection("bookings").createIndex({
+      priestName: 1,
+      date: 1,
+      startTime: 1,
+      status: 1,
+      queueNumber: 1
+    }),
+    db.collection("confessors").createIndex(
+      { priestName: 1, userId: 1 },
+      { unique: true }
+    )
+  ]);
+}
+
+async function runTransaction(callback) {
+  const session = client.startSession();
+
+  try {
+    let result;
+
+    await session.withTransaction(async () => {
+      result = await callback(session);
+    }, {
+      readConcern: { level: "snapshot" },
+      writeConcern: { w: "majority" },
+      readPreference: "primary"
+    });
+
+    return result;
+  } finally {
+    await session.endSession();
+  }
+}
 
 app.post("/api/register", authLimiter, async (req, res) => {
   try {
@@ -237,116 +478,116 @@ app.post("/api/register", authLimiter, async (req, res) => {
       church
     } = req.body;
 
-    if (typeof phone !== "string" || typeof password !== "string" || !phone || !password) {
-      return res.status(400).json({ success: false, error: "بيانات غير صحيحة" });
+    if (
+      !isString(fullName, 2, 100) ||
+      !isString(phone, 7, 20) ||
+      !validPassword(password) ||
+      !validDate(birthDate) ||
+      !isString(address || "", 0, 300) ||
+      !isString(educationStage || "", 0, 100) ||
+      !isString(churchGroup || "", 0, 100) ||
+      !isString(job || "", 0, 100) ||
+      !isString(church || "", 0, 150)
+    ) {
+      return sendError(res, 400, "بيانات التسجيل غير صحيحة");
     }
 
-    const usersCollection = db.collection("users");
+    const normalizedPhone = phone.trim();
 
-    const existingUser = await usersCollection.findOne({ phone });
+    const hashedPassword = await bcrypt.hash(password, 12);
 
-    if (existingUser) {
-      return res.status(400).json({
-        success: false,
-        error: "رقم الهاتف مستخدم بالفعل"
-      });
-    }
-
-    const hashedPassword = await bcrypt.hash(password, 10);
-
-    const result = await usersCollection.insertOne({
-      fullName,
+    const result = await db.collection("users").insertOne({
+      fullName: fullName.trim(),
       birthDate,
-      phone,
+      phone: normalizedPhone,
       password: hashedPassword,
-      address: address || "",
-      educationStage: educationStage || "",
-      churchGroup: churchGroup || "",
-      job: job || "",
-      church: church || ""
+      address: (address || "").trim(),
+      educationStage: (educationStage || "").trim(),
+      churchGroup: (churchGroup || "").trim(),
+      job: (job || "").trim(),
+      church: (church || "").trim(),
+      createdAt: new Date()
     });
 
-    const token = signToken({ id: result.insertedId.toString(), role: "user" });
+    const token = signToken({
+      id: result.insertedId.toString(),
+      role: "user"
+    });
 
-    res.json({
+    return res.status(201).json({
       success: true,
       token,
       userId: result.insertedId
     });
   } catch (err) {
-    handleError(res, err);
+    if (err?.code === 11000) {
+      return sendError(res, 409, "رقم الهاتف مستخدم بالفعل");
+    }
+
+    return handleError(res, err);
   }
 });
 
-app.post("/api/create-priest", authLimiter, requireAdminSecret, async (req, res) => {
-  try {
-    const { name, password } = req.body;
+app.post(
+  "/api/create-priest",
+  authLimiter,
+  requireAdminSecret,
+  async (req, res) => {
+    try {
+      const { name, password } = req.body;
 
-    if (!name || !password) {
-      return res.status(400).json({
-        success: false,
-        error: "الاسم وكلمة المرور مطلوبان"
+      if (!isString(name, 2, 100) || !validPassword(password)) {
+        return sendError(res, 400, "الاسم وكلمة المرور غير صحيحة");
+      }
+
+      const hashedPassword = await bcrypt.hash(password, 12);
+
+      const result = await db.collection("priests").insertOne({
+        name: name.trim(),
+        password: hashedPassword,
+        createdAt: new Date()
       });
-    }
 
-    const priestsCollection = db.collection("priests");
-
-    const existingPriest = await priestsCollection.findOne({ name });
-
-    if (existingPriest) {
-      return res.status(400).json({
-        success: false,
-        error: "الكاهن موجود بالفعل"
+      return res.status(201).json({
+        success: true,
+        priestId: result.insertedId
       });
+    } catch (err) {
+      if (err?.code === 11000) {
+        return sendError(res, 409, "الكاهن موجود بالفعل");
+      }
+
+      return handleError(res, err);
     }
-
-    const hashedPassword = await bcrypt.hash(password, 10);
-
-    const result = await priestsCollection.insertOne({
-      name,
-      password: hashedPassword
-    });
-
-    res.json({
-      success: true,
-      priestId: result.insertedId
-    });
-  } catch (err) {
-    handleError(res, err);
   }
-});
+);
 
 app.post("/api/login", authLimiter, async (req, res) => {
   try {
     const { phone, password } = req.body;
 
-    if (typeof phone !== "string" || typeof password !== "string") {
-      return res.status(400).json({ success: false, error: "بيانات غير صحيحة" });
+    if (!isString(phone, 7, 20) || !validPassword(password)) {
+      return sendError(res, 400, "بيانات غير صحيحة");
     }
 
-    const usersCollection = db.collection("users");
+    const user = await db.collection("users").findOne({
+      phone: phone.trim()
+    });
 
-    const user = await usersCollection.findOne({ phone });
-
-    if (!user) {
-      return res.status(400).json({
-        success: false,
-        error: "رقم الهاتف أو كلمة المرور غير صحيحة"
-      });
+    if (!user || !(await bcrypt.compare(password, user.password))) {
+      return sendError(
+        res,
+        401,
+        "رقم الهاتف أو كلمة المرور غير صحيحة"
+      );
     }
 
-    const match = await bcrypt.compare(password, user.password);
+    const token = signToken({
+      id: user._id.toString(),
+      role: "user"
+    });
 
-    if (!match) {
-      return res.status(400).json({
-        success: false,
-        error: "رقم الهاتف أو كلمة المرور غير صحيحة"
-      });
-    }
-
-    const token = signToken({ id: user._id.toString(), role: "user" });
-
-    res.json({
+    return res.json({
       success: true,
       token,
       user: {
@@ -355,7 +596,7 @@ app.post("/api/login", authLimiter, async (req, res) => {
       }
     });
   } catch (err) {
-    handleError(res, err);
+    return handleError(res, err);
   }
 });
 
@@ -363,33 +604,24 @@ app.post("/api/priest-login", authLimiter, async (req, res) => {
   try {
     const { name, password } = req.body;
 
-    if (typeof name !== "string" || typeof password !== "string") {
-      return res.status(400).json({ success: false, error: "بيانات غير صحيحة" });
+    if (!isString(name, 2, 100) || !validPassword(password)) {
+      return sendError(res, 400, "بيانات غير صحيحة");
     }
 
-    const priestsCollection = db.collection("priests");
+    const priest = await db.collection("priests").findOne({
+      name: name.trim()
+    });
 
-    const priest = await priestsCollection.findOne({ name });
-
-    if (!priest) {
-      return res.status(400).json({
-        success: false,
-        error: "الكاهن غير موجود"
-      });
+    if (!priest || !(await bcrypt.compare(password, priest.password))) {
+      return sendError(res, 401, "بيانات دخول الكاهن غير صحيحة");
     }
 
-    const match = await bcrypt.compare(password, priest.password);
+    const token = signToken({
+      name: priest.name,
+      role: "priest"
+    });
 
-    if (!match) {
-      return res.status(400).json({
-        success: false,
-        error: "بيانات دخول الكاهن غير صحيحة"
-      });
-    }
-
-    const token = signToken({ name: priest.name, role: "priest" });
-
-    res.json({
+    return res.json({
       success: true,
       token,
       priest: {
@@ -398,540 +630,822 @@ app.post("/api/priest-login", authLimiter, async (req, res) => {
       }
     });
   } catch (err) {
-    handleError(res, err);
+    return handleError(res, err);
   }
 });
 
 app.get("/api/priests", async (req, res) => {
   try {
-    const priests = await db
-      .collection("priests")
-      .find({}, { projection: { password: 0 } })
+    const priests = await db.collection("priests")
+      .find({}, {
+        projection: { password: 0 }
+      })
       .toArray();
 
-    res.json(priests);
+    return res.json(priests);
   } catch (err) {
-    handleError(res, err);
+    return handleError(res, err);
   }
 });
 
-app.get("/api/users/:id", authenticate, requireSelfUser("id"), async (req, res) => {
-  try {
-    const { id } = req.params;
-    const usersCollection = db.collection("users");
-    const user = await usersCollection.findOne({ _id: new ObjectId(id) });
-    if (!user) {
-      return res.status(404).json({ success: false, error: "المستخدم غير موجود" });
+app.get(
+  "/api/users/:id",
+  authenticate,
+  requireSelfUser("id"),
+  async (req, res) => {
+    try {
+      const user = await db.collection("users").findOne({
+        _id: objectId(req.params.id)
+      });
+
+      if (!user) {
+        return sendError(res, 404, "المستخدم غير موجود");
+      }
+
+      return res.json({
+        success: true,
+        user: {
+          id: user._id,
+          fullName: user.fullName
+        }
+      });
+    } catch (err) {
+      if (err.statusCode === 400) {
+        return sendError(res, 400, "معرف المستخدم غير صحيح");
+      }
+
+      return handleError(res, err);
     }
-    res.json({ success: true, user: { id: user._id, fullName: user.fullName } });
-  } catch (err) {
-    handleError(res, err);
   }
-});
+);
 
-app.get("/api/user-bookings/:userId", authenticate, requireSelfUser("userId"), async (req, res) => {
-  try {
-    const { userId } = req.params;
-    const bookingsCollection = db.collection("bookings");
-    const bookings = await bookingsCollection.find({ userId: new ObjectId(userId) }).toArray();
-    res.json(bookings);
-  } catch (err) {
-    handleError(res, err);
+app.get(
+  "/api/user-bookings/:userId",
+  authenticate,
+  requireSelfUser("userId"),
+  async (req, res) => {
+    try {
+      const bookings = await db.collection("bookings")
+        .find({
+          userId: objectId(req.params.userId)
+        })
+        .sort({ date: 1, startTime: 1 })
+        .toArray();
+
+      return res.json(bookings);
+    } catch (err) {
+      if (err.statusCode === 400) {
+        return sendError(res, 400, "معرف المستخدم غير صحيح");
+      }
+
+      return handleError(res, err);
+    }
   }
-});
+);
 
 app.get("/api/priest-slots", authenticate, async (req, res) => {
   try {
     const { priestName } = req.query;
 
-    if (typeof priestName !== "string" || !priestName) {
-      return res.status(400).json({ success: false, error: "بيانات غير صحيحة" });
+    if (!isString(priestName, 2, 100)) {
+      return sendError(res, 400, "بيانات غير صحيحة");
     }
 
-    const slotsCollection = db.collection("priestSlots");
-
-    let slots = await slotsCollection.find({ priestName }).toArray();
+    const slots = await db.collection("priestSlots")
+      .find({
+        priestName: priestName.trim()
+      })
+      .sort({ date: 1, startTime: 1 })
+      .toArray();
 
     const formattedSlots = slots
-      .filter(s => s.bookedCount < s.maxSlots)
-      .map(s => ({
-        _id: s._id,
-        date: s.date,
-        startTime: s.startTime,
-        maxSlots: s.maxSlots,
-        bookedCount: s.bookedCount,
-        slotsLeft: s.maxSlots - s.bookedCount
+      .filter(slot => slot.bookedCount < slot.maxSlots)
+      .map(slot => ({
+        _id: slot._id,
+        date: slot.date,
+        startTime: slot.startTime,
+        maxSlots: slot.maxSlots,
+        bookedCount: slot.bookedCount,
+        slotsLeft: slot.maxSlots - slot.bookedCount
       }));
 
-    res.json(formattedSlots);
+    return res.json(formattedSlots);
   } catch (err) {
-    handleError(res, err);
+    return handleError(res, err);
   }
 });
 
-app.post("/api/bookings", authenticate, requireRole("user"), async (req, res) => {
-  try {
-    const userId = req.auth.id;
-    const { priestName, date, startTime } = req.body;
+app.post(
+  "/api/bookings",
+  authenticate,
+  requireRole("user"),
+  async (req, res) => {
+    try {
+      const userId = objectId(req.auth.id);
+      const { priestName, date, startTime } = req.body;
 
-    if (
-      typeof priestName !== "string" || !priestName ||
-      typeof date !== "string" || !date ||
-      typeof startTime !== "string" || !startTime
-    ) {
-      return res.status(400).json({ success: false, error: "بيانات غير صحيحة" });
-    }
-
-    const slotsCollection = db.collection("priestSlots");
-    const bookingsCollection = db.collection("bookings");
-
-    const existingBooking = await bookingsCollection.findOne({
-      userId: new ObjectId(userId),
-      priestName,
-      date,
-      status: { $in: ["pending", "accepted"] }
-    });
-
-    if (existingBooking) {
-      return res.status(400).json({
-        success: false,
-        error: "لقد قمت بحجز هذا الموعد بالفعل"
-      });
-    }
-
-    const slot = await slotsCollection.findOne({
-      priestName,
-      date
-    });
-
-    if (!slot) {
-      return res.status(404).json({
-        success: false,
-        error: "الموعد غير موجود"
-      });
-    }
-
-    if (slot.bookedCount >= slot.maxSlots) {
-      return res.status(400).json({
-        success: false,
-        error: "اكتمل العدد لهذا الموعد"
-      });
-    }
-
-    const result = await bookingsCollection.insertOne({
-      userId: new ObjectId(userId),
-      priestName,
-      date,
-      startTime,
-      status: "pending",
-      createdAt: new Date()
-    });
-
-    const user = await db.collection("users").findOne({ _id: new ObjectId(userId) });
-
-    notifyPriest(priestName, "bookings-updated");
-    notifyPriest(priestName, "new-booking", { fullName: user?.fullName || "شخص", date });
-
-    res.json({
-      success: true,
-      bookingId: result.insertedId
-    });
-
-  } catch (err) {
-    handleError(res, err);
-  }
-});
-
-app.post("/api/priest-slots", authenticate, requireRole("priest"), async (req, res) => {
-  try {
-    const priestName = req.auth.name;
-    const { date, startTime, slotsLeft } = req.body;
-    const maxSlots = Number(slotsLeft);
-
-    if (
-      typeof date !== "string" || !date ||
-      typeof startTime !== "string" || !startTime ||
-      !Number.isFinite(maxSlots) || maxSlots <= 0
-    ) {
-      return res.status(400).json({ success: false, error: "بيانات غير صحيحة" });
-    }
-
-    await db.collection("priestSlots").insertOne({
-      priestName,
-      date,
-      startTime,
-      maxSlots,
-      bookedCount: 0,
-      createdAt: new Date()
-    });
-
-    notifyPriest(priestName, "slots-updated");
-    notifyPriest(priestName, "new-slot", { date, startTime });
-
-    res.json({
-      success: true
-    });
-  } catch (err) {
-    handleError(res, err);
-  }
-});
-
-app.get("/api/priest-slots/:priestName", authenticate, requireSelfPriest("priestName"), async (req, res) => {
-  try {
-    const slots = await db
-      .collection("priestSlots")
-      .find({ priestName: decodeURIComponent(req.params.priestName) })
-      .sort({ date: 1 })
-      .toArray();
-
-    const formatted = slots.map(s => ({
-      _id: s._id,
-      date: s.date,
-      startTime: s.startTime,
-      maxSlots: s.maxSlots,
-      bookedCount: s.bookedCount,
-      slotsLeft: s.maxSlots - s.bookedCount
-    }));
-
-    res.json(formatted);
-  } catch (err) {
-    handleError(res, err);
-  }
-});
-
-app.delete("/api/priest-slots/:id", authenticate, requireRole("priest"), async (req, res) => {
-  try {
-    const slot = await db.collection("priestSlots").findOne({
-      _id: new ObjectId(req.params.id)
-    });
-
-    if (!slot) {
-      return res.status(404).json({ success: false, error: "الموعد غير موجود" });
-    }
-
-    if (slot.priestName !== req.auth.name) {
-      return res.status(403).json({ success: false, error: "غير مصرح لك بهذا الإجراء" });
-    }
-
-    await db.collection("priestSlots").deleteOne({
-      _id: new ObjectId(req.params.id)
-    });
-
-    notifyPriest(slot.priestName, "slots-updated");
-
-    res.json({
-      success: true
-    });
-  } catch (err) {
-    handleError(res, err);
-  }
-});
-
-app.get("/api/bookings/:priestName", authenticate, requireSelfPriest("priestName"), async (req, res) => {
-  try {
-    const priestName = decodeURIComponent(req.params.priestName);
-    const bookingsCollection = db.collection("bookings");
-
-    const bookings = await bookingsCollection.aggregate([
-      { $match: { priestName } },
-      {
-        $lookup: {
-          from: "users",
-          localField: "userId",
-          foreignField: "_id",
-          as: "userProfile"
-        }
-      },
-      { $unwind: { path: "$userProfile", preserveNullAndEmptyArrays: true } }
-    ]).toArray();
-
-    const formatted = bookings.map(b => ({
-      _id: b._id,
-      userProfile: b.userProfile ? {
-        _id: b.userProfile._id,
-        fullName: b.userProfile.fullName,
-        phone: b.userProfile.phone,
-        birthDate: b.userProfile.birthDate
-      } : null,
-      date: b.date,
-      status: b.status,
-      queueNumber: b.queueNumber
-    }));
-
-    res.json(formatted);
-  } catch (err) {
-    handleError(res, err);
-  }
-});
-
-app.get("/api/confessors/:priestName", authenticate, requireSelfPriest("priestName"), async (req, res) => {
-  try {
-    const priestName = decodeURIComponent(req.params.priestName);
-
-    const confessors = await db
-      .collection("confessors")
-      .find({ priestName })
-      .sort({ fullName: 1 })
-      .toArray();
-
-    res.json(confessors);
-  } catch (err) {
-    handleError(res, err);
-  }
-});
-
-app.delete("/api/confessors/:id", authenticate, requireRole("priest"), async (req, res) => {
-  try {
-    const { id } = req.params;
-
-    const confessor = await db.collection("confessors").findOne({
-      _id: new ObjectId(id)
-    });
-
-    if (!confessor) {
-      return res.status(404).json({ success: false, error: "السجل غير موجود" });
-    }
-
-    if (confessor.priestName !== req.auth.name) {
-      return res.status(403).json({ success: false, error: "غير مصرح لك بهذا الإجراء" });
-    }
-
-    await db.collection("confessors").deleteOne({ _id: new ObjectId(id) });
-
-    notifyPriest(confessor.priestName, "confessors-updated");
-
-    res.json({ success: true });
-  } catch (err) {
-    handleError(res, err);
-  }
-});
-
-app.patch("/api/bookings/:id", authenticate, requireRole("priest"), async (req, res) => {
-  try {
-    const { id } = req.params;
-    const { status } = req.body;
-    const bookingsCollection = db.collection("bookings");
-
-    const booking = await bookingsCollection.findOne({
-      _id: new ObjectId(id)
-    });
-
-    if (!booking) {
-      return res.status(404).json({
-        success: false,
-        error: "الحجز غير موجود"
-      });
-    }
-
-    if (booking.priestName !== req.auth.name) {
-      return res.status(403).json({ success: false, error: "غير مصرح لك بهذا الإجراء" });
-    }
-
-    if (status === "accepted") {
-      if (booking.status === "accepted") {
-        return res.status(400).json({
-          success: false,
-          error: "تم قبول هذا الحجز بالفعل"
-        });
+      if (
+        !isString(priestName, 2, 100) ||
+        !validDate(date) ||
+        !validTime(startTime) ||
+        date < getToday()
+      ) {
+        return sendError(res, 400, "بيانات الحجز غير صحيحة");
       }
+
+      const result = await runTransaction(async session => {
+        const bookings = db.collection("bookings");
+        const slots = db.collection("priestSlots");
+
+        const existing = await bookings.findOne({
+          userId,
+          priestName: priestName.trim(),
+          date,
+          status: { $in: ["pending", "accepted"] }
+        }, { session });
+
+        if (existing) {
+          return { error: "ALREADY_BOOKED" };
+        }
+
+        const slot = await slots.findOne({
+          priestName: priestName.trim(),
+          date,
+          startTime
+        }, { session });
+
+        if (!slot) {
+          return { error: "SLOT_NOT_FOUND" };
+        }
+
+        if (slot.bookedCount >= slot.maxSlots) {
+          return { error: "SLOT_FULL" };
+        }
+
+        const inserted = await bookings.insertOne({
+          userId,
+          priestName: priestName.trim(),
+          date,
+          startTime,
+          status: "pending",
+          createdAt: new Date()
+        }, { session });
+
+        return {
+          bookingId: inserted.insertedId
+        };
+      });
+
+      if (result.error === "ALREADY_BOOKED") {
+        return sendError(res, 409, "لقد قمت بحجز هذا الموعد بالفعل");
+      }
+
+      if (result.error === "SLOT_NOT_FOUND") {
+        return sendError(res, 404, "الموعد غير موجود");
+      }
+
+      if (result.error === "SLOT_FULL") {
+        return sendError(res, 400, "اكتمل العدد لهذا الموعد");
+      }
+
+      const user = await db.collection("users").findOne(
+        { _id: userId },
+        { projection: { fullName: 1 } }
+      );
+
+      notifyPriest(priestName.trim(), "bookings-updated");
+      notifyPriest(priestName.trim(), "new-booking", {
+        fullName: user?.fullName || "شخص",
+        date,
+        startTime
+      });
+
+      return res.status(201).json({
+        success: true,
+        bookingId: result.bookingId
+      });
+    } catch (err) {
+      return handleError(res, err);
+    }
+  }
+);
+
+app.post(
+  "/api/priest-slots",
+  authenticate,
+  requireRole("priest"),
+  async (req, res) => {
+    try {
+      const { date, startTime, slotsLeft } = req.body;
+      const maxSlots = Number(slotsLeft);
+
+      if (
+        !validDate(date) ||
+        date < getToday() ||
+        !validTime(startTime) ||
+        !Number.isInteger(maxSlots) ||
+        maxSlots < 1 ||
+        maxSlots > 500
+      ) {
+        return sendError(res, 400, "بيانات الموعد غير صحيحة");
+      }
+
+      await db.collection("priestSlots").insertOne({
+        priestName: req.auth.name,
+        date,
+        startTime,
+        maxSlots,
+        bookedCount: 0,
+        createdAt: new Date()
+      });
+
+      notifyPriest(req.auth.name, "slots-updated");
+      notifyPriest(req.auth.name, "new-slot", {
+        date,
+        startTime
+      });
+
+      return res.status(201).json({
+        success: true
+      });
+    } catch (err) {
+      if (err?.code === 11000) {
+        return sendError(res, 409, "هذا الموعد موجود بالفعل");
+      }
+
+      return handleError(res, err);
+    }
+  }
+);
+
+app.get(
+  "/api/priest-slots/:priestName",
+  authenticate,
+  requireSelfPriest("priestName"),
+  async (req, res) => {
+    try {
+      const slots = await db.collection("priestSlots")
+        .find({
+          priestName: req.auth.name
+        })
+        .sort({ date: 1, startTime: 1 })
+        .toArray();
+
+      return res.json(slots.map(slot => ({
+        _id: slot._id,
+        date: slot.date,
+        startTime: slot.startTime,
+        maxSlots: slot.maxSlots,
+        bookedCount: slot.bookedCount,
+        slotsLeft: slot.maxSlots - slot.bookedCount
+      })));
+    } catch (err) {
+      return handleError(res, err);
+    }
+  }
+);
+
+app.delete(
+  "/api/priest-slots/:id",
+  authenticate,
+  requireRole("priest"),
+  async (req, res) => {
+    try {
+      const id = objectId(req.params.id);
+
       const slot = await db.collection("priestSlots").findOne({
-        priestName: booking.priestName,
-        date: booking.date
+        _id: id,
+        priestName: req.auth.name
       });
 
       if (!slot) {
-        return res.status(400).json({
-          success: false,
-          error: "الموعد غير موجود"
-        });
+        return sendError(res, 404, "الموعد غير موجود");
       }
 
-      if (slot.bookedCount >= slot.maxSlots) {
-        return res.status(400).json({
-          success: false,
-          error: "اكتمل العدد"
-        });
-      }
-
-      const queueNumber = slot.bookedCount + 1;
-
-      await bookingsCollection.updateOne(
-        {
-          _id: new ObjectId(id)
-        },
-        {
-          $set: {
-            status: "accepted",
-            queueNumber
-          }
-        }
-      );
-
-      await db.collection("priestSlots").updateOne(
-        {
-          _id: slot._id
-        },
-        {
-          $inc: {
-            bookedCount: 1
-          }
-        }
-      );
-
-      notifyPriest(booking.priestName, "bookings-updated");
-      notifyPriest(booking.priestName, "slots-updated");
-      notifyUser(booking.userId, "booking-status", {
-        status: "accepted",
-        priestName: booking.priestName,
-        date: booking.date,
-        queueNumber
+      const activeBookings = await db.collection("bookings").countDocuments({
+        priestName: slot.priestName,
+        date: slot.date,
+        startTime: slot.startTime,
+        status: { $in: ["pending", "accepted"] }
       });
-    } else {
-      const wasAccepted = booking.status === "accepted";
 
-      if (wasAccepted) {
-        await db.collection("priestSlots").updateOne(
-          {
-            priestName: booking.priestName,
-            date: booking.date
-          },
-          {
-            $inc: {
-              bookedCount: -1
-            }
-          }
+      if (activeBookings > 0) {
+        return sendError(
+          res,
+          409,
+          "لا يمكن حذف موعد مرتبط بحجوزات قائمة"
         );
       }
 
-      await bookingsCollection.deleteOne({
-        _id: new ObjectId(id)
+      await db.collection("priestSlots").deleteOne({
+        _id: id,
+        priestName: req.auth.name
       });
 
-      const acceptedBookings = await bookingsCollection
+      notifyPriest(req.auth.name, "slots-updated");
+
+      return res.json({ success: true });
+    } catch (err) {
+      if (err.statusCode === 400) {
+        return sendError(res, 400, "معرف الموعد غير صحيح");
+      }
+
+      return handleError(res, err);
+    }
+  }
+);
+
+app.get(
+  "/api/bookings/:priestName",
+  authenticate,
+  requireSelfPriest("priestName"),
+  async (req, res) => {
+    try {
+      const bookings = await db.collection("bookings").aggregate([
+        {
+          $match: {
+            priestName: req.auth.name
+          }
+        },
+        {
+          $lookup: {
+            from: "users",
+            localField: "userId",
+            foreignField: "_id",
+            as: "userProfile"
+          }
+        },
+        {
+          $unwind: {
+            path: "$userProfile",
+            preserveNullAndEmptyArrays: true
+          }
+        },
+        {
+          $sort: {
+            date: 1,
+            startTime: 1,
+            queueNumber: 1
+          }
+        }
+      ]).toArray();
+
+      return res.json(bookings.map(booking => ({
+        _id: booking._id,
+        userProfile: booking.userProfile ? {
+          _id: booking.userProfile._id,
+          fullName: booking.userProfile.fullName,
+          phone: booking.userProfile.phone,
+          birthDate: booking.userProfile.birthDate
+        } : null,
+        date: booking.date,
+        startTime: booking.startTime,
+        status: booking.status,
+        queueNumber: booking.queueNumber
+      })));
+    } catch (err) {
+      return handleError(res, err);
+    }
+  }
+);
+
+app.get(
+  "/api/confessors/:priestName",
+  authenticate,
+  requireSelfPriest("priestName"),
+  async (req, res) => {
+    try {
+      const confessors = await db.collection("confessors")
         .find({
-          priestName: booking.priestName,
-          date: booking.date,
-          status: "accepted"
+          priestName: req.auth.name
         })
-        .sort({ queueNumber: 1 })
+        .sort({ fullName: 1 })
         .toArray();
 
-      for (let i = 0; i < acceptedBookings.length; i++) {
-        await bookingsCollection.updateOne(
+      return res.json(confessors);
+    } catch (err) {
+      return handleError(res, err);
+    }
+  }
+);
+
+app.delete(
+  "/api/confessors/:id",
+  authenticate,
+  requireRole("priest"),
+  async (req, res) => {
+    try {
+      const id = objectId(req.params.id);
+
+      const result = await db.collection("confessors").deleteOne({
+        _id: id,
+        priestName: req.auth.name
+      });
+
+      if (!result.deletedCount) {
+        return sendError(res, 404, "السجل غير موجود");
+      }
+
+      notifyPriest(req.auth.name, "confessors-updated");
+
+      return res.json({ success: true });
+    } catch (err) {
+      if (err.statusCode === 400) {
+        return sendError(res, 400, "معرف السجل غير صحيح");
+      }
+
+      return handleError(res, err);
+    }
+  }
+);
+
+app.patch(
+  "/api/bookings/:id",
+  authenticate,
+  requireRole("priest"),
+  async (req, res) => {
+    try {
+      const id = objectId(req.params.id);
+      const { status } = req.body;
+
+      if (!["accepted", "rejected"].includes(status)) {
+        return sendError(res, 400, "حالة الحجز غير صحيحة");
+      }
+
+      const result = await runTransaction(async session => {
+        const bookings = db.collection("bookings");
+        const slots = db.collection("priestSlots");
+
+        const booking = await bookings.findOne({
+          _id: id,
+          priestName: req.auth.name
+        }, { session });
+
+        if (!booking) {
+          return { error: "NOT_FOUND" };
+        }
+
+        if (booking.status !== "pending") {
+          return { error: "INVALID_STATUS" };
+        }
+
+        if (status === "accepted") {
+          const slot = await slots.findOneAndUpdate(
+            {
+              priestName: booking.priestName,
+              date: booking.date,
+              startTime: booking.startTime,
+              $expr: {
+                $lt: ["$bookedCount", "$maxSlots"]
+              }
+            },
+            {
+              $inc: { bookedCount: 1 }
+            },
+            {
+              session,
+              returnDocument: "after"
+            }
+          );
+
+          if (!slot) {
+            return { error: "SLOT_FULL" };
+          }
+
+          const queueNumber = slot.bookedCount;
+
+          const update = await bookings.updateOne(
+            {
+              _id: id,
+              status: "pending"
+            },
+            {
+              $set: {
+                status: "accepted",
+                queueNumber,
+                updatedAt: new Date()
+              }
+            },
+            { session }
+          );
+
+          if (!update.modifiedCount) {
+            throw new Error("BOOKING_UPDATE_FAILED");
+          }
+
+          return {
+            booking,
+            status: "accepted",
+            queueNumber
+          };
+        }
+
+        const update = await bookings.updateOne(
           {
-            _id: acceptedBookings[i]._id
+            _id: id,
+            status: "pending"
           },
           {
             $set: {
-              queueNumber: i + 1
+              status: "rejected",
+              updatedAt: new Date()
             }
-          }
+          },
+          { session }
         );
+
+        if (!update.modifiedCount) {
+          throw new Error("BOOKING_UPDATE_FAILED");
+        }
+
+        return {
+          booking,
+          status: "rejected"
+        };
+      });
+
+      if (result.error === "NOT_FOUND") {
+        return sendError(res, 404, "الحجز غير موجود");
       }
+
+      if (result.error === "INVALID_STATUS") {
+        return sendError(res, 409, "لا يمكن تعديل حالة هذا الحجز");
+      }
+
+      if (result.error === "SLOT_FULL") {
+        return sendError(res, 409, "اكتمل العدد لهذا الموعد");
+      }
+
+      const booking = result.booking;
 
       notifyPriest(booking.priestName, "bookings-updated");
-      if (wasAccepted) {
-        notifyPriest(booking.priestName, "slots-updated");
-      }
+      notifyPriest(booking.priestName, "slots-updated");
+
       notifyUser(booking.userId, "booking-status", {
-        status: "rejected",
-        priestName: booking.priestName,
-        date: booking.date
-      });
-    }
-
-    res.json({
-      success: true
-    });
-
-  } catch (err) {
-    handleError(res, err);
-  }
-});
-
-app.post("/api/bookings/:id/confession", authenticate, requireRole("priest"), async (req, res) => {
-  try {
-    const { id } = req.params;
-    const { confessed } = req.body;
-
-    const bookingsCollection = db.collection("bookings");
-    const usersCollection = db.collection("users");
-    const confessorsCollection = db.collection("confessors");
-
-    const booking = await bookingsCollection.findOne({ _id: new ObjectId(id) });
-
-    if (!booking) {
-      return res.status(404).json({ success: false, error: "الحجز غير موجود" });
-    }
-
-    if (booking.priestName !== req.auth.name) {
-      return res.status(403).json({ success: false, error: "غير مصرح لك بهذا الإجراء" });
-    }
-
-    if (booking.status !== "accepted") {
-      return res.status(400).json({ success: false, error: "هذا الحجز غير مقبول بعد" });
-    }
-
-    const user = await usersCollection.findOne({ _id: booking.userId });
-
-    const today = new Date().toISOString().split("T")[0];
-
-    const confessorData = {
-      priestName: booking.priestName,
-      userId: booking.userId,
-      fullName: user?.fullName || "",
-      phone: user?.phone || "",
-      birthDate: user?.birthDate || "",
-      address: user?.address || "",
-      educationStage: user?.educationStage || "",
-      churchGroup: user?.churchGroup || "",
-      job: user?.job || "",
-      church: user?.church || "",
-      updatedAt: new Date()
-    };
-
-    if (confessed) {
-      confessorData.lastConfessionDate = today;
-    }
-
-    await confessorsCollection.updateOne(
-      { priestName: booking.priestName, userId: booking.userId },
-      {
-        $set: confessorData,
-        $setOnInsert: { createdAt: new Date() }
-      },
-      { upsert: true }
-    );
-
-    await bookingsCollection.deleteOne({ _id: new ObjectId(id) });
-
-    const acceptedBookings = await bookingsCollection
-      .find({
+        status: result.status,
         priestName: booking.priestName,
         date: booking.date,
-        status: "accepted"
-      })
-      .sort({ queueNumber: 1 })
-      .toArray();
+        startTime: booking.startTime,
+        ...(result.queueNumber
+          ? { queueNumber: result.queueNumber }
+          : {})
+      });
 
-    for (let i = 0; i < acceptedBookings.length; i++) {
-      await bookingsCollection.updateOne(
-        { _id: acceptedBookings[i]._id },
-        { $set: { queueNumber: i + 1 } }
-      );
+      return res.json({
+        success: true,
+        ...(result.queueNumber
+          ? { queueNumber: result.queueNumber }
+          : {})
+      });
+    } catch (err) {
+      if (err.statusCode === 400) {
+        return sendError(res, 400, "معرف الحجز غير صحيح");
+      }
+
+      return handleError(res, err);
     }
-
-    notifyPriest(booking.priestName, "bookings-updated");
-    notifyPriest(booking.priestName, "slots-updated");
-    notifyPriest(booking.priestName, "confessors-updated");
-    notifyUser(booking.userId, "booking-status", {
-      status: "closed",
-      priestName: booking.priestName,
-      date: booking.date
-    });
-    
-    res.json({ success: true });
-  } catch (err) {
-    handleError(res, err);
   }
+);
+
+app.post(
+  "/api/bookings/:id/confession",
+  authenticate,
+  requireRole("priest"),
+  async (req, res) => {
+    try {
+      const id = objectId(req.params.id);
+      const { confessed } = req.body;
+
+      if (typeof confessed !== "boolean") {
+        return sendError(res, 400, "بيانات الاعتراف غير صحيحة");
+      }
+
+      const result = await runTransaction(async session => {
+        const bookings = db.collection("bookings");
+        const users = db.collection("users");
+        const confessors = db.collection("confessors");
+        const slots = db.collection("priestSlots");
+
+        const booking = await bookings.findOne({
+          _id: id,
+          priestName: req.auth.name
+        }, { session });
+
+        if (!booking) {
+          return { error: "NOT_FOUND" };
+        }
+
+        if (booking.status !== "accepted") {
+          return { error: "NOT_ACCEPTED" };
+        }
+
+        const user = await users.findOne({
+          _id: booking.userId
+        }, { session });
+
+        const today = getToday();
+
+        const confessorData = {
+          priestName: booking.priestName,
+          userId: booking.userId,
+          fullName: user?.fullName || "",
+          phone: user?.phone || "",
+          birthDate: user?.birthDate || "",
+          address: user?.address || "",
+          educationStage: user?.educationStage || "",
+          churchGroup: user?.churchGroup || "",
+          job: user?.job || "",
+          church: user?.church || "",
+          updatedAt: new Date()
+        };
+
+        if (confessed) {
+          confessorData.lastConfessionDate = today;
+        }
+
+        await confessors.updateOne(
+          {
+            priestName: booking.priestName,
+            userId: booking.userId
+          },
+          {
+            $set: confessorData,
+            $setOnInsert: {
+              createdAt: new Date()
+            }
+          },
+          {
+            upsert: true,
+            session
+          }
+        );
+
+        const deleted = await bookings.deleteOne({
+          _id: id,
+          status: "accepted"
+        }, { session });
+
+        if (!deleted.deletedCount) {
+          throw new Error("BOOKING_DELETE_FAILED");
+        }
+
+        const slotUpdate = await slots.updateOne(
+          {
+            priestName: booking.priestName,
+            date: booking.date,
+            startTime: booking.startTime,
+            bookedCount: { $gt: 0 }
+          },
+          {
+            $inc: { bookedCount: -1 }
+          },
+          { session }
+        );
+
+        if (!slotUpdate.modifiedCount) {
+          throw new Error("SLOT_COUNT_UPDATE_FAILED");
+        }
+
+        const acceptedBookings = await bookings.find({
+          priestName: booking.priestName,
+          date: booking.date,
+          startTime: booking.startTime,
+          status: "accepted"
+        }, {
+          session
+        }).sort({
+          queueNumber: 1
+        }).toArray();
+
+        for (let i = 0; i < acceptedBookings.length; i++) {
+          await bookings.updateOne(
+            { _id: acceptedBookings[i]._id },
+            {
+              $set: { queueNumber: i + 1 }
+            },
+            { session }
+          );
+        }
+
+        return { booking };
+      });
+
+      if (result.error === "NOT_FOUND") {
+        return sendError(res, 404, "الحجز غير موجود");
+      }
+
+      if (result.error === "NOT_ACCEPTED") {
+        return sendError(res, 400, "هذا الحجز غير مقبول بعد");
+      }
+
+      const booking = result.booking;
+
+      notifyPriest(booking.priestName, "bookings-updated");
+      notifyPriest(booking.priestName, "slots-updated");
+      notifyPriest(booking.priestName, "confessors-updated");
+
+      notifyUser(booking.userId, "booking-status", {
+        status: "closed",
+        priestName: booking.priestName,
+        date: booking.date,
+        startTime: booking.startTime
+      });
+
+      return res.json({ success: true });
+    } catch (err) {
+      if (err.statusCode === 400) {
+        return sendError(res, 400, "معرف الحجز غير صحيح");
+      }
+
+      return handleError(res, err);
+    }
+  }
+);
+
+app.use((req, res) => {
+  return sendError(res, 404, "المسار غير موجود");
 });
+
+app.use((err, req, res, next) => {
+  console.error(err);
+
+  if (res.headersSent) {
+    return next(err);
+  }
+
+  if (err.message === "Origin not allowed") {
+    return sendError(res, 403, "غير مصرح لهذا الدومين");
+  }
+
+  if (err instanceof SyntaxError && err.status === 400) {
+    return sendError(res, 400, "صيغة JSON غير صحيحة");
+  }
+
+  return sendError(res, 500, "حدث خطأ في السيرفر، حاول مرة أخرى");
+});
+
+async function startServer() {
+  try {
+    await client.connect();
+
+    db = client.db();
+
+    await db.command({ ping: 1 });
+
+    console.log("Connected to MongoDB successfully");
+
+    await createIndexes();
+
+    console.log("Database indexes created successfully");
+
+    await deleteExpiredBookings();
+
+    cleanupInterval = setInterval(async () => {
+      try {
+        await deleteExpiredBookings();
+      } catch (err) {
+        console.error("Cleanup error:", err);
+      }
+    }, 5 * 60 * 1000);
+
+    cleanupInterval.unref();
+
+    server.listen(PORT, "0.0.0.0", () => {
+      console.log(`Server is running on port ${PORT}`);
+    });
+  } catch (err) {
+    console.error("Server startup error:", err);
+
+    await client.close().catch(() => {});
+
+    process.exit(1);
+  }
+}
+
+async function shutdown(signal) {
+  console.log(`${signal} received. Shutting down...`);
+
+  if (cleanupInterval) {
+    clearInterval(cleanupInterval);
+  }
+
+  server.close(async () => {
+    try {
+      await io.close();
+      await client.close();
+      process.exit(0);
+    } catch (err) {
+      console.error("Shutdown error:", err);
+      process.exit(1);
+    }
+  });
+
+  setTimeout(() => {
+    process.exit(1);
+  }, 10000).unref();
+}
+
+process.on("SIGTERM", () => shutdown("SIGTERM"));
+process.on("SIGINT", () => shutdown("SIGINT"));
+
+startServer();
